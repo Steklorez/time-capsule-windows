@@ -39,6 +39,7 @@ sealed class SetupForm : Form
         AutoScaleMode = AutoScaleMode.None;
         Text = T.Title;
         Font = new Font("Segoe UI", 9f);
+        try { Icon = Icon.ExtractAssociatedIcon(Environment.ProcessPath!); } catch (Exception) { }
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
         StartPosition = FormStartPosition.CenterScreen;

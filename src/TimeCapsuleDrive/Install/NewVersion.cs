@@ -166,6 +166,7 @@ sealed class UpdateForm : Form
         AutoScaleMode = AutoScaleMode.None;
         Text = "Time Capsule Drive";
         Font = new Font("Segoe UI", 9f);
+        try { Icon = Icon.ExtractAssociatedIcon(Environment.ProcessPath!); } catch (Exception) { }
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false; MinimizeBox = false;
         StartPosition = FormStartPosition.CenterScreen;

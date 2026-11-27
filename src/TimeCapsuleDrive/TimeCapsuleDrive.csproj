@@ -11,9 +11,10 @@
     <PlatformTarget>x64</PlatformTarget>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <SelfContained>false</SelfContained>
-    <Version>1.4.0</Version>
+    <Version>1.4.1</Version>
     <Product>Time Capsule Drive</Product>
     <AssemblyTitle>Time Capsule Drive</AssemblyTitle>
+    <ApplicationIcon>app.ico</ApplicationIcon>
     <TieredPGO>true</TieredPGO>
     <NoWarn>$(NoWarn);CA1416</NoWarn>
   </PropertyGroup>
