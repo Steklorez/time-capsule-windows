@@ -286,6 +286,36 @@ Time Capsule quirks the code works around:
 
 If the program is useful to you, a ⭐ helps other Time Capsule owners find it.
 
+### "The drive did not appear": Windows is blocking the program
+
+**What you see.** Setup ends with "The drive did not appear", and
+`C:\ProgramData\TimeCapsuleDrive\timecapsule.log` contains a `System.IO.FileLoadException` for `winfsp-msil`
+with the code `0x800711C7` and the text "An Application Control policy has blocked this file".
+
+**Why.** This is Smart App Control, a Windows 11 feature that is separate from the Microsoft Defender
+antivirus. It only lets programs and libraries run if Microsoft already trusts them: they carry a known
+digital signature or have a good reputation in Microsoft's cloud database. Everything else is blocked
+automatically, and you are not asked. Here it blocks `winfsp-msil.dll`, a part of WinFsp, the file system
+driver the program uses to show the Time Capsule as a drive, so the drive cannot be connected. It does not
+mean a virus was found: the file simply has not built up enough reputation with Microsoft yet.
+
+**How to check.** Run this in PowerShell:
+
+```powershell
+(Get-MpComputerStatus).SmartAppControlState
+```
+
+If the answer is `On`, this is the cause.
+
+**How to fix.** Start → Windows Security → App & browser control → Smart App Control settings → **Off**.
+Then run the setup again.
+
+> **Before you switch it off:**
+> - Once Smart App Control is off, it cannot be turned back on without resetting or reinstalling Windows. This
+>   is how Microsoft designed it.
+> - There is no way to add an exception for a single program.
+> - Microsoft Defender antivirus, SmartScreen and the firewall keep working as before.
+
 ## Licence
 
 Time Capsule Drive is free software, released under the [GNU General Public License v3.0](LICENSE).
