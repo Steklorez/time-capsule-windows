@@ -31,6 +31,12 @@ public sealed class AfpFork
     public bool Writable => (Access & Write) != 0;
     internal object? Session;
     internal ushort Ref;
+    /// <summary>The file as the server described it in the reply that opened this fork.</summary>
+    public Entry? Opened { get; internal set; }
+    /// <summary>The largest size our own requests can have given the file (write forks only).</summary>
+    internal long SizeBound;
+    /// <summary>Set once another computer turns out to have added to the file: the fork is not used any more.</summary>
+    internal AfpException? Lost;
     internal AfpFork(string path, ushort access) { Path = path; Access = access; }
 }
 
@@ -60,6 +66,31 @@ public sealed class AfpClient : IDisposable
     bool _extendedSleep;
     AfpConnectionException? _connectFailure;
     long _connectFailedAt;
+    /// <summary>Counts wake-ups: a failure of an attempt begun before the computer slept says nothing about now.</summary>
+    int _wakes;
+    /// <summary>When the first failed attempt of the current outage began; 0 while there is no outage.</summary>
+    long _outageSince;
+    Task<DsiConnection>? _attempt;
+    readonly object _attemptLock = new();
+    AfpException? _authFailure;
+    long _authFailedAt;
+    /// <summary>A rejected password is not offered again for this long (just under the 5 minutes the drive waits).</summary>
+    const int AuthPauseMs = 295_000;
+    /// <summary>
+    /// The pause when this password has worked before: a device that is just restarting may refuse a login for
+    /// a moment.
+    /// </summary>
+    const int KnownGoodAuthPauseMs = 15_000;
+    bool _loggedIn;
+
+    public const int DefaultPatienceMs = 25_000;
+    volatile int _patienceMs = DefaultPatienceMs;
+    /// <summary>
+    /// How long an outage is waited out: operations are held back and retried instead of failing. It is counted
+    /// per outage, not per operation: once it is used up, everything fails at once until a connection succeeds,
+    /// so a device that is switched off freezes Explorer only one time. 0 = never wait.
+    /// </summary>
+    public int PatienceMs { get => _patienceMs; set => _patienceMs = value; }
 
     public int MaxWrite { get; private set; } = 0x10000;
     /// <summary>The server reported that something on the volume changed (possibly by another client).</summary>
@@ -109,6 +140,13 @@ public sealed class AfpClient : IDisposable
     {
         using var c = new DsiConnection(host, port, new DsiRequestIds());
         new AfpClient(host, port, "", user, password, null, _ => { }).Login(c);
+        var res = VolumeNames(c);
+        try { c.Command(new Msg(20).U8(0).Span, "FPLogout"); } catch (AfpConnectionException) { }
+        return res;
+    }
+
+    static List<string> VolumeNames(DsiConnection c)
+    {
         var r = c.Command(new Msg(16).U8(0).Span, "FPGetSrvrParms");
         Check(r, "listing volumes");
         var d = r.Span;
@@ -120,13 +158,49 @@ public sealed class AfpClient : IDisposable
             res.Add(Encoding.UTF8.GetString(d.Slice(o + 2, len)));
             o += 2 + len;
         }
-        try { c.Command(new Msg(20).U8(0).Span, "FPLogout"); } catch (AfpConnectionException) { }
         return res;
     }
 
     // ---------------------------------------------------------------- session
 
     DsiConnection Connect()
+    {
+        if (PatienceMs > 0 && Interlocked.Read(ref _outageSince) != 0 && !Patient) return ConnectInBackground();
+        while (true)
+        {
+            try { return TryConnect(); }
+            catch (AfpConnectionException) when (Patient) { Thread.Sleep(500); }
+        }
+    }
+
+    /// <summary>
+    /// For an outage that is no longer waited out. An attempt to reach a device that is switched off takes many
+    /// seconds, so it runs on its own: whoever starts it waits briefly (enough when the device is back), and
+    /// everyone who comes while it is still under way fails at once.
+    /// </summary>
+    DsiConnection ConnectInBackground()
+    {
+        Task<DsiConnection> attempt;
+        lock (_attemptLock)
+        {
+            if (_attempt is { IsCompleted: false }) throw new AfpConnectionException("the server is not reachable (still trying)");
+            attempt = _attempt = Task.Run(TryConnect);
+        }
+        if (!((IAsyncResult)attempt).AsyncWaitHandle.WaitOne(2000)) throw new AfpConnectionException("the server is not reachable (still trying)");
+        return attempt.GetAwaiter().GetResult();
+    }
+
+    /// <summary>True while the current outage is still young enough to be waited out.</summary>
+    bool Patient
+    {
+        get
+        {
+            long since = Interlocked.Read(ref _outageSince), now = Environment.TickCount64;
+            return since != 0 && now - since < PatienceMs && now >= _noReconnectUntil;
+        }
+    }
+
+    DsiConnection TryConnect()
     {
         lock (_connLock)
         {
@@ -135,15 +209,19 @@ public sealed class AfpClient : IDisposable
             _conn = null;
             if (Environment.TickCount64 < _noReconnectUntil)
                 throw new AfpConnectionException("the server disconnected this user and asked not to reconnect yet");
+            if (_authFailure != null && Environment.TickCount64 - _authFailedAt < (_loggedIn ? KnownGoodAuthPauseMs : AuthPauseMs)) throw _authFailure;
             // After a failed attempt, fail fast for a few seconds: otherwise every waiting file operation would
             // spend its own long connect timeout, one after another, and the whole drive would freeze.
-            if (_connectFailure != null && Environment.TickCount64 - _connectFailedAt < 5000)
-                throw new AfpConnectionException(_connectFailure.Message, _connectFailure);
+            var failure = _connectFailure; // Wake() clears it without the lock
+            if (failure != null && Environment.TickCount64 - _connectFailedAt < (Patient ? 2000 : 5000))
+                throw new AfpConnectionException(failure.Message, failure);
+            int wakes = Volatile.Read(ref _wakes);
+            long began = Environment.TickCount64;
             try
             {
                 DsiConnection c;
                 try { c = ConnectNow(); }
-                catch (AfpConnectionException) when (Relocate != null && Environment.TickCount64 - _relocateAskedAt > 60_000)
+                catch (AfpConnectionException e) when (e.InnerException is not AfpException && Relocate != null && Environment.TickCount64 - _relocateAskedAt > 60_000)
                 {
                     // Not reachable at the known address: maybe it has a new one. Asked at most once a minute.
                     _relocateAskedAt = Environment.TickCount64;
@@ -160,13 +238,25 @@ public sealed class AfpClient : IDisposable
             }
             catch (AfpConnectionException e)
             {
-                _connectFailure = e;
-                _connectFailedAt = Environment.TickCount64;
-                ConnectionChanged?.Invoke(false, 0, e.Message);
+                if (wakes == Volatile.Read(ref _wakes))
+                {
+                    _connectFailure = e;
+                    _connectFailedAt = Environment.TickCount64;
+                    Interlocked.CompareExchange(ref _outageSince, began, 0);
+                }
+                // The code is set when the login worked but the disk could not be opened. (ParamErr there means
+                // an unknown disk, not a wrong password.)
+                int code = e.InnerException is AfpException a ? (a.Code == AfpError.ParamErr ? AfpError.ObjectNotFound : a.Code) : 0;
+                ConnectionChanged?.Invoke(false, code, e.Message);
                 throw;
             }
             catch (AfpException e)
             {
+                if (e.Code is AfpError.UserNotAuth or AfpError.AccessDenied or AfpError.ParamErr)
+                {
+                    _authFailure = e;
+                    _authFailedAt = Environment.TickCount64;
+                }
                 ConnectionChanged?.Invoke(false, e.Code, e.Message);
                 throw;
             }
@@ -189,6 +279,7 @@ public sealed class AfpClient : IDisposable
             try
             {
                 Login(c);
+                _loggedIn = true;
                 // Reconnecting: our previous session may still exist on the server and would keep our own files
                 // locked against us. Announcing a new start time makes the server discard it together with
                 // everything it held; open files are then simply reopened on this session.
@@ -199,7 +290,8 @@ public sealed class AfpClient : IDisposable
                 if (_registered) _stamp++;
                 RegisterSession(c);
                 var r = c.Command(new Msg(24).U8(0).U16(0x0020).PStr(_volume).Span, "FPOpenVol");
-                Check(r, "opening volume '" + _volume + "'");
+                if (r.Error is AfpError.AccessDenied or AfpError.UserNotAuth) Check(r, "opening volume '" + _volume + "'");
+                if (r.Error != 0) throw VolumeNotOpened(c, r.Error);
                 _volId = BinaryPrimitives.ReadUInt16BigEndian(r.Span.Slice(2));
                 _log($"connected to {_host}, volume '{_volume}', user '{(IsGuest ? "guest" : _user)}'");
             }
@@ -208,8 +300,30 @@ public sealed class AfpClient : IDisposable
             MaxWrite = Math.Max(0x8000, c.ServerQuantum - 4096);
             _conn = c;
             _connectFailure = null;
+            _authFailure = null;
+            Interlocked.Exchange(ref _outageSince, 0);
             return c;
         }
+    }
+
+    /// <summary>
+    /// The login worked but the disk did not open: right after the device starts, its disk may not be mounted
+    /// yet. That passes, so it counts as a connection failure (retried), not as an answer about a file.
+    /// </summary>
+    AfpConnectionException VolumeNotOpened(DsiConnection c, int error)
+    {
+        var cause = new AfpException(error, "opening volume '" + _volume + "'");
+        string message = cause.Message;
+        try
+        {
+            var names = VolumeNames(c);
+            if (!names.Contains(_volume))
+                message = $"the server has no disk named '{_volume}' (it offers: {(names.Count > 0 ? string.Join(", ", names) : "none")}); "
+                    + "a device that has just started may not list it yet";
+        }
+        catch (Exception e) when (e is AfpException or AfpConnectionException or ArgumentException) { }
+        c.TryCommand(new Msg(20).U8(0).Span, 2000);
+        return new AfpConnectionException(message, cause);
     }
 
     bool IsGuest => _user.Length == 0 && _password.Length == 0;
@@ -329,6 +443,12 @@ public sealed class AfpClient : IDisposable
     /// <summary>The computer woke up.</summary>
     public void Wake()
     {
+        // The network needs a moment again: wait for it anew, and do not answer from an earlier failure.
+        Interlocked.Increment(ref _wakes);
+        _connectFailure = null;
+        Interlocked.Exchange(ref _outageSince, 0);
+        // Without a session there is nothing to wake, and an attempt under way may hold the lock for long.
+        if (Volatile.Read(ref _conn) is not { Dead: false }) return;
         lock (_connLock)
         {
             if (_conn is not { Dead: false } c) return;
@@ -365,11 +485,12 @@ public sealed class AfpClient : IDisposable
 
     void Drop(DsiConnection? c)
     {
+        if (c == null) return; // nothing to drop, and no reason to wait for an attempt that holds the lock
         lock (_connLock)
         {
-            if (c != null && ReferenceEquals(_conn, c)) { _conn = null; }
+            if (ReferenceEquals(_conn, c)) { _conn = null; }
         }
-        try { c?.Fail(new IOException("dropped")); } catch { }
+        try { c.Fail(new IOException("dropped")); } catch { }
     }
 
     /// <summary>Test hook: cuts the connection the way a network failure would (no goodbye to the server).</summary>
@@ -387,6 +508,7 @@ public sealed class AfpClient : IDisposable
     /// </summary>
     T Run<T>(Func<DsiConnection, bool, T> op)
     {
+        long deadline = 0;
         for (int attempt = 0; ; attempt++)
         {
             DsiConnection? c = null;
@@ -395,11 +517,15 @@ public sealed class AfpClient : IDisposable
                 c = Connect();
                 return op(c, attempt > 0);
             }
-            catch (AfpConnectionException e) when (attempt < 2)
+            catch (AfpConnectionException e)
             {
-                _log("connection problem, retrying: " + e.Message);
+                if (attempt == 0) deadline = Environment.TickCount64 + PatienceMs;
                 Drop(c);
-                Thread.Sleep(300 + 1500 * attempt);
+                // No connection at all: Connect() has already waited as long as the outage is worth. A connection
+                // that keeps breaking: at least three tries, then as many as fit into the patience.
+                if (c == null || (attempt >= 2 && Environment.TickCount64 >= deadline)) throw;
+                if (attempt == 0) _log("connection problem, retrying: " + e.Message);
+                Thread.Sleep(Math.Min(300 + 1500 * attempt, 3000));
             }
         }
     }
@@ -482,8 +608,9 @@ public sealed class AfpClient : IDisposable
     }
 
     /// <summary>
-    /// Directory id of a folder. The Time Capsule refuses to create objects through a multi-component path,
-    /// so everything that changes the tree addresses its target as (parent directory id, name).
+    /// Directory id of a folder. The Time Capsule refuses to create objects through a multi-component path, so
+    /// creating addresses its target as (parent directory id, name). Everything else takes the whole path: one
+    /// request less, and the server resolves the path at the moment it acts.
     /// </summary>
     uint DirId(DsiConnection c, string dirPath)
     {
@@ -496,10 +623,10 @@ public sealed class AfpClient : IDisposable
     }
 
     /// <summary>Command header addressing <paramref name="path"/> as (parent directory id, name).</summary>
-    Msg PathCmd(DsiConnection c, byte cmd, byte flag, string path)
+    Msg CreateCmd(DsiConnection c, byte cmd, string path)
     {
         var (dir, name) = SplitPath(path);
-        return new Msg(cmd).U8(flag).U16(_volId).U32(DirId(c, dir)).Path(ToServerPath(name));
+        return new Msg(cmd).U8(0).U16(_volId).U32(DirId(c, dir)).Path(ToServerPath(name));
     }
 
     static Entry ParseEntry(ReadOnlySpan<byte> p, bool isDir)
@@ -573,21 +700,21 @@ public sealed class AfpClient : IDisposable
 
     public void CreateFile(string path) => Run((c, retry) =>
     {
-        var r = c.Command(PathCmd(c, 7, 0, path).Span, "FPCreateFile");
+        var r = c.Command(CreateCmd(c, 7, path).Span, "FPCreateFile");
         if (!(retry && r.Error == AfpError.ObjectExists)) Check(r, "creating " + path);
         return 0;
     });
 
     public void CreateDir(string path) => Run((c, retry) =>
     {
-        var r = c.Command(PathCmd(c, 6, 0, path).Span, "FPCreateDir");
+        var r = c.Command(CreateCmd(c, 6, path).Span, "FPCreateDir");
         if (!(retry && r.Error == AfpError.ObjectExists)) Check(r, "creating folder " + path);
         return 0;
     });
 
     public void Delete(string path) => Run((c, retry) =>
     {
-        var r = c.Command(PathCmd(c, 8, 0, path).Span, "FPDelete");
+        var r = c.Command(new Msg(8).U8(0).U16(_volId).U32(RootDirId).Path(ToServerPath(path)).Span, "FPDelete");
         if (!(retry && r.Error == AfpError.ObjectNotFound)) Check(r, "deleting " + path);
         return 0;
     });
@@ -596,9 +723,8 @@ public sealed class AfpClient : IDisposable
     {
         if (retry && !Exists(c, from) && Exists(c, to)) return 0; // the first attempt went through
         var (toDir, toName) = SplitPath(to);
-        var (fromDir, fromName) = SplitPath(from);
-        var w = new Msg(23).U8(0).U16(_volId).U32(DirId(c, fromDir)).U32(DirId(c, toDir))
-            .Path(ToServerPath(fromName)).Path(Array.Empty<byte>()).Path(ToServerPath(toName));
+        var w = new Msg(23).U8(0).U16(_volId).U32(RootDirId).U32(RootDirId)
+            .Path(ToServerPath(from)).Path(ToServerPath(toDir)).Path(ToServerPath(toName));
         Check(c.Command(w.Span, "FPMoveAndRename"), $"renaming {from} to {to}");
         return 0;
     });
@@ -608,8 +734,7 @@ public sealed class AfpClient : IDisposable
     {
         ushort bitmap = (ushort)((create.HasValue ? 0x0004 : 0) | (mod.HasValue ? 0x0008 : 0));
         if (bitmap == 0) return 0;
-        var (dir, name) = SplitPath(path);
-        var w = new Msg(35).U8(0).U16(_volId).U32(DirId(c, dir)).U16(bitmap).Path(ToServerPath(name)).PadEven();
+        var w = new Msg(35).U8(0).U16(_volId).U32(RootDirId).U16(bitmap).Path(ToServerPath(path)).PadEven();
         if (create.HasValue) w.U32((uint)create.Value);
         if (mod.HasValue) w.U32((uint)mod.Value);
         Check(c.Command(w.Span, "FPSetFileDirParms"), "setting times of " + path);
@@ -633,12 +758,29 @@ public sealed class AfpClient : IDisposable
     {
         lock (f)
         {
+            if (f.Lost != null) throw f.Lost;
             if (ReferenceEquals(f.Session, c.Session)) return f.Ref;
-            var w = new Msg(26).U8(0).U16(_volId).U32(RootDirId).U16(0).U16(f.Access).Path(ToServerPath(f.Path));
+            var w = new Msg(26).U8(0).U16(_volId).U32(RootDirId).U16(FileBitmap).U16(f.Access).Path(ToServerPath(f.Path));
             var r = c.Command(w.Span, "FPOpenFork");
             Check(r, "opening " + f.Path);
-            f.Ref = BinaryPrimitives.ReadUInt16BigEndian(r.Span.Slice(2));
+            ushort fref = BinaryPrimitives.ReadUInt16BigEndian(r.Span.Slice(2));
+            var opened = ParseEntry(r.Span.Slice(4), false); // bitmap, fork number, then the parameters asked for
+            if (f.Writable)
+            {
+                if (f.Opened == null) f.SizeBound = (long)opened.Size;
+                else if ((long)opened.Size > f.SizeBound)
+                {
+                    // Reopened after a lost connection and longer than anything we sent: writing by the old
+                    // size would overwrite what somebody else added.
+                    c.TryCommand(new Msg(4).U8(0).U16(fref).Span, 3000);
+                    f.Lost = new AfpException(AfpError.FileBusy, "reopening " + f.Path + " (another computer added to it while the connection was down)");
+                    _log(f.Lost.Message);
+                    throw f.Lost;
+                }
+            }
+            f.Ref = fref;
             f.Session = c.Session;
+            f.Opened = opened;
             return f.Ref;
         }
     }
@@ -649,8 +791,7 @@ public sealed class AfpClient : IDisposable
         object? session;
         lock (f) { session = f.Session; fref = f.Ref; f.Session = null; }
         if (session == null) return;
-        DsiConnection? c;
-        lock (_connLock) c = _conn;
+        var c = Volatile.Read(ref _conn); // not under the lock: a slow attempt to reconnect may hold it
         // The fork only exists on the session it was opened in (or one that took that session over).
         if (c is { Dead: false })
         {
@@ -699,6 +840,7 @@ public sealed class AfpClient : IDisposable
         var c = Connect();
         ushort fref = ForkRef(c, f);
         var w = new Msg(61).U8(0).U16(fref).U64((ulong)offset).U64((ulong)data.Length);
+        lock (f) f.SizeBound = Math.Max(f.SizeBound, offset + data.Length); // before sending: it may arrive even if the answer does not
         return new PendingWrite(c, c.BeginWrite(w.Span, data));
     }
 
@@ -724,7 +866,7 @@ public sealed class AfpClient : IDisposable
             for (int attempt = 0; ; attempt++)
             {
                 try { EndWrite(BeginWrite(f, offset + done, data.AsSpan(done, n))); break; }
-                catch (AfpConnectionException) when (attempt < 10) { Thread.Sleep(attempt == 0 ? 300 : 6000); }
+                catch (AfpConnectionException) when (attempt < (PatienceMs > 0 ? 10 : 2)) { Thread.Sleep(attempt == 0 ? 300 : 6000); } // 2: shutting down
             }
             done += n;
         }
@@ -733,7 +875,9 @@ public sealed class AfpClient : IDisposable
     public void SetSize(AfpFork f, long size) => Run(c =>
     {
         ushort fref = ForkRef(c, f);
+        lock (f) f.SizeBound = Math.Max(f.SizeBound, size);
         Check(c.Command(new Msg(31).U8(0).U16(fref).U16(0x0800).U64((ulong)size).Span, "FPSetForkParms"), "resizing " + f.Path);
+        lock (f) f.SizeBound = size;
         return 0;
     });
 
@@ -753,7 +897,9 @@ public sealed class AfpClient : IDisposable
     /// <summary>Orderly goodbye: close the volume, log out, end the session. Open forks must be closed first.</summary>
     public void Dispose()
     {
-        lock (_connLock)
+        // An attempt to connect still under way has nothing to say goodbye to, and must not hold up a stop.
+        if (!Monitor.TryEnter(_connLock, 3000)) return;
+        try
         {
             if (_conn is { Dead: false } c)
             {
@@ -763,6 +909,7 @@ public sealed class AfpClient : IDisposable
             _conn?.Dispose();
             _conn = null;
         }
+        finally { Monitor.Exit(_connLock); }
     }
 
     // ---------------------------------------------------------------- message builder

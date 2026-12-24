@@ -24,11 +24,18 @@ sealed class SetupForm : Form
     readonly System.Windows.Forms.Timer _stateTimer = new() { Interval = 3000 };
     readonly Button _connect = new(), _install = new(), _remove = new(), _close = new();
     readonly TextBox _log = new() { Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical };
-    readonly LinkLabel _update = new() { Visible = false };
+    readonly LinkLabel _update = new() { UseMnemonic = false };
+    readonly Button _check = new();
+    readonly ProgressBar _progress = new() { Visible = false, Maximum = 1000 };
+    Version? _newer; // a published version newer than this program
+    CancellationTokenSource? _download;
     readonly Config? _existing;
-
-    [System.Runtime.InteropServices.DllImport("user32.dll")]
-    static extern uint GetDpiForSystem();
+    bool _changing; // installing or removing: closing the window now would leave that half done
+    readonly float _scale;
+    readonly int _fullHeight; // of the client area, scaled; Windows may already have cut a taller window short
+    // For tests of small screens, set by reflection inside their own process: the scale, working area and height of
+    // the window's title bar and border to lay the window out for.
+    internal static Tuple<float, Rectangle, int>? TestScreen = null;
 
     public SetupForm()
     {
@@ -86,14 +93,22 @@ sealed class SetupForm : Form
         Add(_shareHint);
         y += 58;
 
-        // Shown only when a newer version has been published; the log below then gives up a line for it.
-        _update.SetBounds(left, y, 528, 20);
+        // The version of this program, and whether there is a newer one.
+        _update.SetBounds(left, y, 340, 38); // two lines, with a link in the second
         _update.LinkClicked += (_, _) => NewVersion.OpenReleasePage();
         Add(_update);
+        _progress.SetBounds(left, y + 20, 340, 10);
+        Add(_progress);
+        _check.Text = T.CheckUpdates;
+        _check.SetBounds(560 - 16 - 172, y, 172, 28);
+        Add(_check);
+        Say(T.VersionFmt, Installer.Version);
+        y += 40;
         _log.SetBounds(left, y, 528, formH - y - 56);
         Add(_log);
 
-        _install.Text = _existing != null ? T.UpdateButton : T.InstallButton;
+        // Over an older installation this is an update: the button says "Install", not "Apply".
+        _install.Text = _existing != null && !(Installer.InstalledVersion() < Version.Parse(Installer.Version)) ? T.UpdateButton : T.InstallButton;
         _install.SetBounds(560 - 16 - 130 - 100, formH - 44, 124, 30);
         _close.Text = T.CloseButton;
         _close.SetBounds(560 - 16 - 96, formH - 44, 96, 30);
@@ -125,15 +140,30 @@ sealed class SetupForm : Form
         _install.Click += async (_, _) => await InstallAsync();
         _remove.Click += async (_, _) => await RemoveAsync();
         _close.Click += (_, _) => Close();
+        _check.Click += async (_, _) =>
+        {
+            if (_download != null) _download.Cancel();
+            else if (_newer != null) await UpdateAsync(_newer);
+            else await CheckUpdateAsync();
+        };
+        FormClosing += (_, e) =>
+        {
+            e.Cancel = _changing && e.CloseReason != CloseReason.WindowsShutDown;
+            if (!e.Cancel) _download?.Cancel();
+        };
+        if (Installer.IsElevated()) Releases.CleanUp();
         Shown += async (_, _) => await DiscoverAsync();
         Shown += async (_, _) => await CheckUpdateAsync();
         _stateTimer.Tick += (_, _) => ShowState();
         _stateTimer.Start();
         ShowState();
-        float k = GetDpiForSystem() / 96f;
+        float k;
+        using (var g = Graphics.FromHwnd(IntPtr.Zero)) k = g.DpiX / 96f; // works on Windows 7 too
+        if (TestScreen != null) { Font = new Font("Segoe UI", 9f * TestScreen.Item1 / k); k = TestScreen.Item1; }
+        _scale = k;
         foreach (Control c in Controls)
             c.SetBounds((int)(c.Left * k), (int)(c.Top * k), (int)(c.Width * k), (int)(c.Height * k));
-        ClientSize = new Size((int)(560 * k), (int)(formH * k));
+        ClientSize = new Size((int)(560 * k), _fullHeight = (int)(formH * k));
         ResumeLayout(false);
         PerformLayout();
 
@@ -145,6 +175,85 @@ sealed class SetupForm : Form
             Add(field);
             top += 32;
         }
+    }
+
+    protected override void OnLoad(EventArgs e)
+    {
+        base.OnLoad(e);
+        Fit(TestScreen?.Item2 ?? Screen.FromControl(this).WorkingArea, TestScreen?.Item3 ?? Height - ClientSize.Height);
+    }
+
+    /// <summary>
+    /// On a screen too low for the whole window (1366×768, or 1920×1080 at 150 %) the log gives up height first,
+    /// then the spare space between the fields, and if that is still not enough the part above the buttons
+    /// scrolls. The buttons at the bottom stay in view. Where the window fits, nothing changes.
+    /// </summary>
+    void Fit(Rectangle work, int frame)
+    {
+        int excess = _fullHeight + frame - work.Height;
+        if (excess <= 0) return;
+        int S(int v) => (int)(v * _scale);
+        SuspendLayout();
+        var footer = new Control[] { _install, _close, _remove };
+        var fields = Controls.Cast<Control>().Where(c => !footer.Contains(c)).ToList();
+
+        // Spare space first. A gap is closed by moving up everything below it.
+        int saved = 0;
+        void Close(int below, int by)
+        {
+            foreach (var c in fields.Where(c => c.Top >= below)) c.Top -= by;
+            saved += by;
+        }
+        void Tighten(Label label, string text)
+        {
+            int need = TextRenderer.MeasureText(text, Font, new Size(label.Width - S(4), 0), TextFormatFlags.WordBreak).Height + S(2);
+            int spare = label.Height - need, bottom = label.Bottom;
+            if (spare <= 0) return;
+            label.Height = need;
+            Close(bottom, spare);
+        }
+        // Texts of several lines were given room to spare; the two that change are measured at their longest.
+        var tall = fields.OfType<Label>().Where(l => l.Text == T.Intro || l.Text == T.ServerHint || l.Text == T.LoginHint)
+            .Select(l => (label: l, text: l.Text))
+            .Append((label: _state, text: string.Format(T.StateShadowed, "Z:")))
+            .Append((label: _shareHint, text: string.Format(T.ShareHint, Environment.MachineName, _shareName.Text.Trim())))
+            .OrderBy(t => t.label.Top).ToList();
+        foreach (var (label, text) in tall) Tighten(label, text);
+        foreach (var c in new Control[] { _server, _login, _password, _volume, _drive }) Close(c.Bottom, S(3));
+        Close(_connect.Bottom, S(4));
+        Close(_status.Bottom, S(4));
+        Close(0, S(6)); // the top margin
+        // Still short: the two hints under the fields take the whole width and so need fewer lines.
+        if (excess - saved > _log.Height - S(38))
+            foreach (var label in fields.OfType<Label>().Where(l => l.Text == T.ServerHint || l.Text == T.LoginHint).OrderBy(l => l.Top).ToList())
+            {
+                label.Left = _state.Left;
+                label.Width = _state.Width;
+                Tighten(label, label.Text);
+            }
+        // Then the log; it also gets back whatever was freed beyond what was needed.
+        int log = Math.Max(S(38), _log.Height - (excess - saved));
+        saved += _log.Height - log;
+        _log.Height = log;
+
+        int height = Math.Max(S(200), work.Height - frame);
+        if (saved < excess)
+        {
+            int bar = SystemInformation.VerticalScrollBarWidth;
+            var body = new Panel { TabIndex = 0 };
+            body.SetBounds(0, 0, ClientSize.Width + bar, height - S(52));
+            foreach (var c in fields) body.Controls.Add(c); // they keep their places and their Tab order
+            body.AutoScroll = true;
+            Controls.Add(body);
+            ClientSize = new Size(body.Width, height);
+            for (int i = 0; i < footer.Length; i++) footer[i].TabIndex = i + 1;
+            _install.Left += bar;
+            _close.Left += bar;
+        }
+        else ClientSize = new Size(ClientSize.Width, height = _fullHeight - excess);
+        foreach (var c in footer) c.Top = height - S(44);
+        ResumeLayout(true);
+        Location = new Point(work.Left + Math.Max(0, (work.Width - Width) / 2), work.Top + Math.Max(0, (work.Height - height - frame) / 2));
     }
 
     /// <summary>Shows in plain words whether the installed drive is connected, and if not, why.</summary>
@@ -172,14 +281,83 @@ sealed class SetupForm : Form
         _state.ForeColor = up ? Color.FromArgb(0, 110, 40) : s.State == Status.Connecting ? SystemColors.ControlText : Color.FromArgb(180, 30, 30);
     }
 
+    /// <summary>The line about versions; with a link to the download page when there is something to do there.</summary>
+    void Say(string format, object first, object? second = null, bool page = false)
+    {
+        string text = string.Format(format, first, second);
+        // The link needs both lines: the label gets its height back before the text, which is what it lays out by.
+        if (page)
+        {
+            _progress.Visible = false;
+            _update.Height = _check.Height * 38 / 28;
+        }
+        _update.Text = page ? text + " " + T.OpenPage : text;
+        _update.LinkArea = page ? new LinkArea(text.Length + 1, T.OpenPage.Length) : new LinkArea(0, 0);
+    }
+
     async Task CheckUpdateAsync()
     {
+        _check.Enabled = false;
+        Say(T.CheckingFmt, Installer.Version);
         var latest = await Task.Run(NewVersion.Latest);
-        if (IsDisposed || latest == null || !NewVersion.IsNewer(latest, Installer.Version)) return;
-        _update.Text = string.Format(T.UpdateLinkFmt, latest, Installer.Version);
-        int shift = _update.Height + _update.Height / 5;
-        _log.SetBounds(_log.Left, _log.Top + shift, _log.Width, _log.Height - shift);
-        _update.Visible = true;
+        if (IsDisposed) return;
+        _check.Enabled = !_changing;
+        if (latest == null) Say(T.CheckFailedFmt, Installer.Version);
+        else if (!NewVersion.IsNewer(latest, Installer.Version)) Say(T.UpToDateFmt, Installer.Version);
+        else
+        {
+            _newer = latest;
+            _check.Text = string.Format(T.UpdateToFmt, latest);
+            Say(T.AvailableFmt, latest, Installer.Version);
+        }
+    }
+
+    /// <summary>Downloads the new setup file, verifies it and hands over to its window. Only ever on a click.</summary>
+    async Task UpdateAsync(Version version)
+    {
+        if (!Releases.Allowed) { Say("{0}", T.NeedAdmin, page: true); return; }
+        using var cancel = _download = new CancellationTokenSource();
+        var others = new Control[] { _connect, _install, _remove };
+        foreach (var c in others) c.Enabled = false;
+        _check.Text = T.CancelButton;
+        Say(T.DownloadingFmt, version, "");
+        _progress.Value = 0;
+        _update.Height = _progress.Top - _update.Top;
+        _progress.Visible = true;
+        bool started = false;
+        try
+        {
+            var shown = System.Diagnostics.Stopwatch.StartNew();
+            // Progress comes back on the window's thread: the download is awaited from it.
+            using var file = await Releases.DownloadAsync(version, (got, total) =>
+            {
+                if (IsDisposed || (shown.ElapsedMilliseconds < 100 && got != total)) return;
+                shown.Restart();
+                if (total > 0) _progress.Value = (int)Math.Min(1000, got * 1000 / total);
+                Say(T.DownloadingFmt, version, string.Format(T.MegabytesFmt, got / 1048576.0, total / 1048576.0));
+            }, cancel.Token);
+            if (IsDisposed) return;
+            file.Run(Installer.UserLetters.Count > 0 ? new string(Installer.UserLetters.ToArray()) : "-");
+            started = true;
+        }
+        catch (OperationCanceledException) { if (!IsDisposed) Say(T.AvailableFmt, version, Installer.Version); }
+        catch (Releases.Rejected e)
+        {
+            Log(e.Message);
+            if (!IsDisposed) Say("{0}", T.UpdateRejected, page: true);
+        }
+        catch (Exception e)
+        {
+            Log(string.Format(T.FailedFmt, e.GetBaseException().Message));
+            if (!IsDisposed) Say("{0}", T.DownloadFailed, page: true);
+        }
+        finally { _download = null; }
+        if (IsDisposed) return;
+        if (started) { Close(); return; }
+        _progress.Visible = false;
+        _update.Height = _check.Height * 38 / 28;
+        _check.Text = string.Format(T.UpdateToFmt, version);
+        foreach (var c in others) c.Enabled = true;
     }
 
     void UpdateShareHint()
@@ -190,7 +368,7 @@ sealed class SetupForm : Form
 
     string Host => (_server.SelectedItem as ServerItem)?.Host ?? _server.Text.Trim();
 
-    void Say(string line)
+    void Log(string line)
     {
         if (IsDisposed) return;
         BeginInvoke(() => _log.AppendText(line + Environment.NewLine));
@@ -198,7 +376,8 @@ sealed class SetupForm : Form
 
     void Busy(bool busy)
     {
-        foreach (Control c in Controls)
+        // On a low screen the fields sit in a scrolling panel, which itself stays enabled.
+        foreach (Control c in Controls.Cast<Control>().SelectMany(c => c is Panel p ? p.Controls.Cast<Control>() : new[] { c }).ToList())
             if (c is not Label && !ReferenceEquals(c, _log)) c.Enabled = !busy;
         if (!busy) UpdateShareHint();
         UseWaitCursor = busy;
@@ -265,35 +444,40 @@ sealed class SetupForm : Form
         };
         Busy(true);
         _status.Text = "";
+        _changing = true;
         try
         {
-            await Task.Run(() => Installer.Install(cfg, Say));
-            _status.Text = string.Format(T.InstalledFmt, cfg.Drive);
+            bool restart = await Task.Run(() => Installer.Install(cfg, Log));
+            _changing = false;
+            _status.Text = restart ? T.RestartNeeded : string.Format(T.InstalledFmt, cfg.Drive);
             MessageBox.Show(this, _status.Text, T.Title, MessageBoxButtons.OK, MessageBoxIcon.Information);
             _install.Text = T.UpdateButton;
             _remove.Visible = true;
         }
         catch (Exception e)
         {
-            Say(string.Format(T.FailedFmt, e.Message));
+            Log(string.Format(T.FailedFmt, e.Message));
             MessageBox.Show(this, string.Format(T.FailedFmt, e.Message), T.Title, MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
-        finally { Busy(false); }
+        finally { _changing = false; Busy(false); }
     }
 
     async Task RemoveAsync()
     {
         if (MessageBox.Show(this, T.ConfirmRemove, T.Title, MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
         Busy(true);
+        _changing = true;
         try
         {
-            await Task.Run(() => Installer.Uninstall(Say));
+            await Task.Run(() => Installer.Uninstall(Log));
+            _changing = false;
             MessageBox.Show(this, T.Removed, T.Title, MessageBoxButtons.OK, MessageBoxIcon.Information);
             Close();
         }
         catch (Exception e)
         {
             MessageBox.Show(this, string.Format(T.FailedFmt, e.Message), T.Title, MessageBoxButtons.OK, MessageBoxIcon.Error);
+            _changing = false;
             Busy(false);
         }
     }

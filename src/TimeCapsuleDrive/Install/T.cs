@@ -51,6 +51,9 @@ static class T
     public static string NeedAdmin => P("Administrator rights are required.", "Нужны права администратора.");
     public static string StepWinFsp => P("Installing WinFsp (the drive component)…", "Установка WinFsp (компонент для диска)…");
     public static string WinFspFailed => P("WinFsp could not be installed.", "Не удалось установить WinFsp.");
+    public static string WinFspTooNew => P("WinFsp {0} is installed, and this program works only with WinFsp {1}. Setup does not replace a newer version.",
+        "Установлен WinFsp {0}, а программа работает только с WinFsp {1}. Более новую версию установщик не заменяет.");
+    public static string RestartNeeded => P("Restart Windows to finish installing WinFsp.", "Перезагрузите Windows, чтобы завершить установку WinFsp.");
     public static string WinFspDownloadFailed => P(
         "Could not download WinFsp from {0} ({1}). Check the internet connection and run setup again.",
         "Не удалось скачать WinFsp с {0} ({1}). Проверьте подключение к интернету и запустите установку снова.");
@@ -85,16 +88,25 @@ static class T
     public static string ShareFailed => P("The drive is connected, but sharing it did not work. Details are in {0}",
         "Диск подключён, но открыть общий доступ не удалось. Подробности в {0}");
     public static string Done => P("Done.", "Готово.");
-    public static string UpdateHeadFmt => P("Time Capsule Drive {0} is available", "Вышла версия Time Capsule Drive {0}");
-    public static string UpdateBodyFmt => P(
-        "You have version {0}. The download page says what has changed. To update, run the new setup file over the installed program; your settings are kept.",
-        "У вас установлена версия {0}. На странице загрузки написано, что изменилось. Чтобы обновиться, запустите новый установщик поверх установленной программы — настройки сохранятся.");
-    public static string UpdateDownload => P("Download page", "Скачать");
-    public static string UpdateLater => P("Remind me later", "Напомнить позже");
-    public static string UpdateSkip => P("Skip this version", "Пропустить версию");
-    public static string UpdateNever => P("Do not tell me about new versions again", "Больше не сообщать о новых версиях");
-    public static string UpdateLinkFmt => P("Version {0} is available (you have {1}) — open the download page",
-        "Доступна версия {0} (у вас {1}) — открыть страницу загрузки");
+    public static string NoticeHeadFmt => P("Version {0} is available", "Вышла версия {0}");
+    public static string NoticeTipFmt => P("Time Capsule Drive: version {0} is available", "Time Capsule Drive: вышла версия {0}");
+    public static string NoticeOpen => P("Open", "Открыть");
+    public static string NoticeSkip => P("Skip this version", "Пропустить эту версию");
+    public static string NoticeNever => P("Do not tell me about new versions", "Не сообщать о новых версиях");
+    public static string VersionFmt => P("Version {0}", "Версия {0}");
+    public static string CheckingFmt => P("Version {0}. Checking for updates…", "Версия {0}. Проверка обновлений…");
+    public static string UpToDateFmt => P("Version {0}. This is the latest one.", "Версия {0} — самая новая.");
+    public static string AvailableFmt => P("Version {0} is available (you have {1}).", "Доступна версия {0} (у вас {1}).");
+    public static string CheckFailedFmt => P("Version {0}. Could not check for updates.", "Версия {0}. Не удалось проверить обновления.");
+    public static string CheckUpdates => P("Check for updates", "Проверить обновления");
+    public static string UpdateToFmt => P("Update to {0}", "Обновить до {0}");
+    public static string CancelButton => P("Cancel", "Отмена");
+    public static string DownloadingFmt => P("Downloading version {0}… {1}", "Загрузка версии {0}… {1}");
+    public static string MegabytesFmt => P("{0:0.0} of {1:0.0} MB", "{0:0.0} из {1:0.0} МБ");
+    public static string DownloadFailed => P("The download failed.", "Не удалось скачать.");
+    public static string UpdateRejected => P("The file did not pass the check and was not run.", "Файл не прошёл проверку и не запущен.");
+    public static string UpdateCut => P("the connection was lost", "связь прервалась");
+    public static string OpenPage => P("Open the download page", "Открыть страницу загрузки");
     public static string StepUpdateTask => P("Setting up the new-version notice…", "Настройка уведомления о новых версиях…");
     public static string Removed => P("Time Capsule Drive has been removed.", "Time Capsule Drive удалена.");
 }

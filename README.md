@@ -110,7 +110,8 @@ Run `TimeCapsuleDriveSetup.exe` and confirm the administrator prompt.
 3. Pick a **drive letter**.
 4. Press **Install**.
 
-The drive appears at once.
+The drive appears at once. The exception is a WinFsp update that needs a restart of Windows: then the drive
+appears after the restart.
 
 **Windows SmartScreen will warn about the file** because it is not code-signed: choose "More info" → "Run
 anyway". The SHA-256 of each release is on the
@@ -167,10 +168,17 @@ it takes a minute and helps everyone with the same device.
 - Do not write inside Time Machine backups.
 - Mac-only metadata (Finder labels, resource forks of old files) is not visible on Windows.
 - The disk of the Time Capsule goes to sleep; the first access after a pause takes about 8 seconds.
-- **New versions.** Once a day the program asks github.com whether a newer version has been published and, if
-  so, shows a notice with a link to the download page. Nothing is downloaded or installed by itself and nothing
-  about your computer or files is sent. To switch it off, tick "Do not tell me about new versions again" in the
-  notice, or disable the task "TimeCapsuleDrive update check" in Windows Task Scheduler.
+- **When the connection is lost**, reading and folder operations wait about 25 seconds, once per outage, and then
+  fail until the connection is back; writes keep trying longer.
+- **After a crash** the program restarts itself (on a real device the drive was back after 6 seconds). The outage
+  behaviour above was tested against a simulated server, not on a real device.
+- **New versions.** At sign-in and once a day the program asks github.com whether a newer version has been
+  published; nothing about your computer or files is sent. If there is one, its icon appears in the notification
+  area with a small card: click either to open the program's window. Closing the card with its X skips that
+  version; the icon's menu can also switch the notices off (or disable the task "TimeCapsuleDrive update check"
+  in Task Scheduler). The window shows the version and checks too when it is opened. Only when you press
+  **Update to …** there is the new setup file downloaded from this repository's release, checked against the
+  SHA-256 GitHub gives for it and started; you then press **Install**. Your settings are kept.
 
 <details>
 <summary><b>Data safety: what was tested</b></summary>
@@ -227,7 +235,7 @@ Implemented from the protocol documentation but not exercised on a live device:
 <details>
 <summary><b>What the installer puts on the computer</b></summary>
 
-Nothing is downloaded: the official WinFsp installer is inside the file, and the program runs on .NET Framework
+Installation downloads nothing: the official WinFsp installer is inside the file, and the program runs on .NET Framework
 4.8, which is part of Windows 10 and 11 (on Windows 7 and 8.1 install it from Microsoft first; the program says
 so if it is missing).
 
@@ -253,6 +261,8 @@ TimeCapsuleDrive stop                 stop the drive (until Windows starts again
 TimeCapsuleDrive probe | ls | selftest | bench | benchw | mount     diagnostic tools
 ```
 
+`mount` run in the foreground exits on the first connect error (the background drive keeps trying).
+
 The settings file holds `key=value` lines: `host`, `volume`, `login`, `password`, `drive`, `share`.
 During development the program reads `credentials.txt` from the project folder (never committed).
 
@@ -271,7 +281,7 @@ the installer and the program.
 
 Time Capsule quirks the code works around:
 
-- creating, deleting and renaming only work when the target is given as "parent folder id + name";
+- creating only works when the target is given as "parent folder id + name";
 - growing a file makes the Time Capsule fill it with zeros, so growth is postponed until the file is closed;
 - its disk goes to sleep; the first access after a pause takes about 8 seconds.
 

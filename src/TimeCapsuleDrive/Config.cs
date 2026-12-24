@@ -29,7 +29,10 @@ sealed class Config
 
     public bool IsGuest => Login.Length == 0 && Password.Length == 0;
 
-    /// <summary>Stable name of this installation for the server (see AfpClient): machine + volume.</summary>
+    /// <summary>
+    /// Stable name of this installation for the server (see AfpClient): machine + server + volume. The server
+    /// is named by what it calls itself when that is known, so a new address after a crash does not change the id.
+    /// </summary>
     public string ClientId
     {
         get
@@ -42,7 +45,7 @@ sealed class Config
             }
             catch (Exception) { }
             if (machine.Length == 0) machine = Environment.MachineName;
-            var hash = SHA256.HashData(Encoding.UTF8.GetBytes(machine + "|" + Host + "|" + Volume));
+            var hash = SHA256.HashData(Encoding.UTF8.GetBytes(machine + "|" + (ServerName.Length > 0 ? ServerName : Host) + "|" + Volume));
             return "tcd-" + Convert.ToHexString(hash, 0, 16);
         }
     }
@@ -101,6 +104,19 @@ sealed class Config
         sb.AppendLine("server_name=" + ServerName);
         sb.AppendLine("model=" + Model);
 
+        WriteInstalled(new UTF8Encoding(false).GetBytes(sb.ToString()));
+        File = InstalledPath;
+    }
+
+    /// <summary>Puts back a settings file saved earlier, byte for byte, with the same protection.</summary>
+    public static void RestoreInstalled(byte[] content)
+    {
+        SecureDataDir();
+        WriteInstalled(content);
+    }
+
+    static void WriteInstalled(byte[] bytes)
+    {
         var sec = new FileSecurity();
         sec.SetAccessRuleProtection(true, false);
         sec.AddAccessRule(new FileSystemAccessRule(Sid(WellKnownSidType.LocalSystemSid), FileSystemRights.FullControl, AccessControlType.Allow));
@@ -108,11 +124,9 @@ sealed class Config
 
         // Created under a fresh name with its final permissions from the first moment, then moved into place.
         string tmp = Path.Combine(DataDir, "config-" + Guid.NewGuid().ToString("N") + ".tmp");
-        var bytes = new UTF8Encoding(false).GetBytes(sb.ToString());
         using (var fs = new System.IO.FileInfo(tmp).Create(FileMode.CreateNew, FileSystemRights.FullControl, FileShare.None, 4096, FileOptions.None, sec))
             fs.Write(bytes);
         System.IO.File.Move(tmp, InstalledPath, true);
-        File = InstalledPath;
     }
 
     static SecurityIdentifier Sid(WellKnownSidType type) => new(type, null);
@@ -148,7 +162,7 @@ sealed class Config
         dir.SetAccessControl(sec);
     }
 
-    static string? Find()
+    public static string? Find()
     {
         // An installed copy only ever uses its own settings file.
         if (!Installer.RunningInstalled)

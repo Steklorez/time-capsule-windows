@@ -1,5 +1,6 @@
 ﻿using System.Diagnostics;
 using System.Net.Http;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
@@ -28,11 +29,15 @@ static class Installer
     public const string StopEventName = @"Global\TimeCapsuleDrive.Stop";
     public const string FileSystemName = "AFP";
     const string UninstallKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\TimeCapsuleDrive";
-    public const string Version = "1.4.1";
+    public const string Version = "1.5.0";
 
     // The official WinFsp release this program was built and tested with.
     const string WinFspUrl = "https://github.com/winfsp/winfsp/releases/download/v2.2/winfsp-2.2.26323.msi";
     const string WinFspSha256 = "36ce01f9eedbbe6842b7fb4bedc79d7d4f71983e8aceb6877b46a07b331c7e19";
+
+    // The WinFsp .NET library inside this program refuses a WinFsp of another major version or of an older
+    // minor one (Fsp.Interop.Api.CheckVersion), so this follows the release above.
+    static readonly Version WinFspNeeded = new(2, 2);
 
     public static string InstallDir => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "TimeCapsuleDrive");
     public static string InstalledExe => Path.Combine(InstallDir, "TimeCapsuleDrive.exe");
@@ -49,14 +54,25 @@ static class Installer
 
     public static bool IsInstalled => File.Exists(InstalledExe) && File.Exists(Config.InstalledPath);
 
-    public static bool WinFspInstalled()
+    /// <summary>True when the WinFsp on this computer is one the program can work with.</summary>
+    public static bool WinFspInstalled() => InstalledWinFsp() is { } v && v.Major == WinFspNeeded.Major && !NeedsWinFsp(v);
+
+    /// <summary>True when the bundled WinFsp has to be installed: there is none, or an older one. Never a downgrade.</summary>
+    static bool NeedsWinFsp(Version? installed) => installed == null || installed < WinFspNeeded;
+
+    /// <summary>Major and minor version of the installed WinFsp, or null when there is none.</summary>
+    static Version? InstalledWinFsp()
     {
         try
         {
             using var k = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry32).OpenSubKey(@"SOFTWARE\WinFsp");
-            return k?.GetValue("InstallDir") is string dir && File.Exists(Path.Combine(dir, "bin", "winfsp-x64.dll"));
+            if (k?.GetValue("InstallDir") is not string dir) return null;
+            string dll = Path.Combine(dir, "bin", "winfsp-x64.dll");
+            if (!File.Exists(dll)) return null;
+            var info = FileVersionInfo.GetVersionInfo(dll);
+            return new Version(info.FileMajorPart, info.FileMinorPart);
         }
-        catch (Exception) { return false; }
+        catch (Exception) { return null; }
     }
 
     /// <summary>
@@ -67,16 +83,37 @@ static class Installer
     /// </summary>
     public static HashSet<char> UserLetters = new();
 
-    /// <summary>The letters in use in the current session, except a drive of ours; in the form passed to --taken.</summary>
+    /// <summary>
+    /// The letters of the current session that the elevated setup cannot see (network and SUBST drives, and
+    /// anything else that exists for this sign-in only, such as rclone and other WinFsp mounts), except a drive
+    /// of ours; in the form passed to --taken. Disks that exist for the whole computer are left out on purpose:
+    /// setup sees them itself, and our installed drive is one of them even while the Time Capsule does not answer.
+    /// </summary>
     public static string LettersTakenInThisSession()
     {
         var letters = new List<char>();
         foreach (var d in DriveInfo.GetDrives())
         {
             char c = char.ToUpperInvariant(d.Name[0]);
-            if (!IsOurDrive(d.Name)) letters.Add(c);
+            if ((d.DriveType == DriveType.Network || IsSubst(c + ":") || !IsGlobal(c + ":")) && !IsOurDrive(d.Name)) letters.Add(c);
         }
         return letters.Count > 0 ? new string(letters.ToArray()) : "-";
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    static extern int QueryDosDevice(string name, StringBuilder target, int max);
+
+    static bool IsSubst(string drive)
+    {
+        var target = new StringBuilder(1024);
+        return QueryDosDevice(drive, target, target.Capacity) > 0 && target.ToString().StartsWith(@"\??\", StringComparison.Ordinal);
+    }
+
+    /// <summary>False for a letter that exists in this sign-in session only.</summary>
+    static bool IsGlobal(string drive)
+    {
+        var target = new StringBuilder(1024);
+        return QueryDosDevice(@"Global\" + drive, target, target.Capacity) > 0;
     }
 
     /// <summary>Drive letters nothing is using right now (the currently configured one is offered too).</summary>
@@ -106,16 +143,27 @@ static class Installer
 
     // ---------------------------------------------------------------- install
 
-    public static void Install(Config cfg, Action<string> say)
+    /// <returns>True when the drive will appear only after Windows has been restarted.</returns>
+    public static bool Install(Config cfg, Action<string> say)
     {
         if (!IsElevated()) throw new InvalidOperationException(T.NeedAdmin);
 
         // Everything that can be checked is checked first, before the working installation is touched.
+        var winfsp = InstalledWinFsp();
+        if (winfsp != null && winfsp.Major > WinFspNeeded.Major)
+            throw new InvalidOperationException(string.Format(T.WinFspTooNew, winfsp, WinFspNeeded));
         Config? previous = null;
         try { if (File.Exists(Config.InstalledPath)) previous = Config.Load(Config.InstalledPath); } catch (Exception) { }
         byte[]? previousConfigFile = null;
         try { if (File.Exists(Config.InstalledPath)) previousConfigFile = File.ReadAllBytes(Config.InstalledPath); } catch (Exception) { }
         string previousShare = previous?.Share ?? "";
+        string? previousVersion = null;
+        try
+        {
+            using var k = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64).OpenSubKey(UninstallKey);
+            previousVersion = k?.GetValue("DisplayVersion") as string;
+        }
+        catch (Exception) { }
 
         cfg.Drive = cfg.Drive.TrimEnd('\\').ToUpperInvariant();
         if (!Regex.IsMatch(cfg.Drive, "^[D-Z]:$")) throw new InvalidOperationException(string.Format(T.BadDrive, cfg.Drive));
@@ -135,23 +183,30 @@ static class Installer
         say(T.StepLogin);
         CheckLogin(cfg);
 
-        if (!WinFspInstalled())
-        {
-            say(T.StepWinFsp);
-            InstallWinFsp(say);
-            if (!WinFspInstalled()) throw new InvalidOperationException(T.WinFspFailed);
-        }
-
         say(T.StepStop);
-        StopService();
+        StopService(); // before WinFsp is updated: the running drive holds the old one open
         RemoveShare(previousShare);
+        var files = new FileSwap();
+        bool restart = false, pending = false;
         try
         {
+            if (NeedsWinFsp(winfsp))
+            {
+                say(T.StepWinFsp);
+                restart = InstallWinFsp();
+                // With a restart outstanding the new files may not be in place yet.
+                if (!restart && !WinFspInstalled()) throw new InvalidOperationException(T.WinFspFailed);
+            }
+
             say(T.StepFiles);
             Directory.CreateDirectory(InstallDir);
+            // A notice about a new version that is showing runs from the program file.
+            CloseNotice();
+            Run("schtasks.exe", $"/End /TN \"{NewVersion.TaskName}\"");
+            FileSwap.DeleteLeftovers(InstallDir);
             string self = Environment.ProcessPath!;
-            if (!RunningInstalled) CopyWithRetry(self, InstalledExe);
-            File.WriteAllBytes(Path.Combine(InstallDir, WinFspLibrary.FileName), WinFspLibrary.Bytes());
+            if (!RunningInstalled) files.Replace(InstalledExe, to => CopyWithRetry(self, to));
+            files.Replace(Path.Combine(InstallDir, WinFspLibrary.FileName), to => File.WriteAllBytes(to, WinFspLibrary.Bytes()));
             RegisterUninstaller(); // from here on the program can be removed through "Apps and features"
             cfg.SaveInstalled();
 
@@ -163,18 +218,21 @@ static class Installer
             Run("schtasks.exe", $"/Run /TN \"{TaskName}\"");
 
             say(T.StepMount);
-            if (!WaitFor(() => IsOurDrive(cfg.Drive), 90))
-                throw new InvalidOperationException(string.Format(T.MountFailed, Path.Combine(Config.DataDir, "timecapsule.log")));
+            if (!WaitFor(() => IsOurDrive(cfg.Drive), restart ? 30 : 90))
+            {
+                if (!restart) throw new InvalidOperationException(string.Format(T.MountFailed, Path.Combine(Config.DataDir, "timecapsule.log")));
+                pending = true; // the start-up task mounts it after the restart
+            }
             // Open Explorer windows do not notice the new drive by themselves.
             if (previous != null && !string.Equals(previous.Drive, cfg.Drive, StringComparison.OrdinalIgnoreCase))
                 ShellNotify.DriveRemoved(previous.Drive);
-            ShellNotify.DriveAdded(cfg.Drive);
+            if (!pending) ShellNotify.DriveAdded(cfg.Drive);
 
             if (cfg.Share.Length > 0)
             {
                 // The running drive creates the share itself (it has to do that again after every restart).
                 say(string.Format(T.StepShare, cfg.Share));
-                if (!WaitFor(() => ShareExists(cfg.Share), 30))
+                if (!pending && !WaitFor(() => ShareExists(cfg.Share), 30))
                     throw new InvalidOperationException(string.Format(T.ShareFailed, Path.Combine(Config.DataDir, "timecapsule.log")));
                 Run("netsh.exe", $"advfirewall firewall delete rule name=\"{FirewallRule}\"");
                 Run("netsh.exe", $"advfirewall firewall add rule name=\"{FirewallRule}\" dir=in action=allow protocol=TCP localport=445 profile=private,domain remoteip=localsubnet");
@@ -183,21 +241,31 @@ static class Installer
         }
         catch (Exception)
         {
-            // Put the previous, working settings back and start the drive with them again.
+            // Put the previous, working program and settings back and start the drive with them again.
+            try { StopService(); } catch (Exception) { }
+            try
+            {
+                files.Undo();
+                if (previousVersion != null) RegisterUninstaller(previousVersion);
+            }
+            catch (Exception e) { say(e.Message); }
             if (previousConfigFile != null)
             {
                 try
                 {
-                    StopService();
-                    previous!.SaveInstalled();
+                    Config.RestoreInstalled(previousConfigFile);
                     Run("schtasks.exe", $"/Run /TN \"{TaskName}\"");
                     say(T.RolledBack);
                 }
-                catch (Exception) { }
+                catch (Exception e) { say(e.Message); }
             }
             throw;
         }
+        FileSwap.DeleteLeftovers(InstallDir); // one still in use is removed by the next installation
+        Releases.CleanUp();
+        if (restart) say(T.RestartNeeded);
         say(T.Done);
+        return pending;
     }
 
     /// <summary>Signs in with the given settings and makes sure the chosen disk exists, reporting problems in plain words.</summary>
@@ -249,7 +317,8 @@ static class Installer
     public static bool BundledWinFspIsValid() =>
         BundledWinFsp() is { } d && Convert.ToHexString(SHA256.HashData(d)).Equals(WinFspSha256, StringComparison.OrdinalIgnoreCase);
 
-    static void InstallWinFsp(Action<string> say)
+    /// <returns>True when Windows has to be restarted to finish the WinFsp installation.</returns>
+    static bool InstallWinFsp()
     {
         // Normally the WinFsp installer travels inside this program. A build made without it downloads the
         // same file instead; either way only the exact, known release is accepted.
@@ -272,6 +341,7 @@ static class Installer
             File.WriteAllBytes(msi, data);
             var (code, _) = Run("msiexec.exe", $"/i \"{msi}\" /qn /norestart");
             if (code != 0 && code != 3010) throw new InvalidOperationException(T.WinFspFailed + " (msiexec " + code + ")");
+            return code == 3010;
         }
         finally
         {
@@ -288,7 +358,8 @@ static class Installer
                 using (ev) ev.Set();
         }
         catch (Exception) { }
-        var deadline = DateTime.UtcNow.AddSeconds(15);
+        // Generous: a drive killed while closing files leaves them locked on the server for minutes.
+        var deadline = DateTime.UtcNow.AddSeconds(45);
         while (DateTime.UtcNow < deadline && Service().Count > 0) Thread.Sleep(300);
         Run("schtasks.exe", $"/End /TN \"{TaskName}\"");
         foreach (var p in Service())
@@ -302,6 +373,29 @@ static class Installer
             int me = Environment.ProcessId;
             return Process.GetProcessesByName("TimeCapsuleDrive").Where(p => p.Id != me && p.SessionId == 0).ToList();
         }
+    }
+
+    /// <summary>Asks a notice showing in this session to close, so that its icon goes with it.</summary>
+    static void CloseNotice()
+    {
+        try
+        {
+            if (!EventWaitHandle.TryOpenExisting(NewVersion.CloseEventName, out var ev)) return;
+            using (ev) ev.Set();
+            Thread.Sleep(1500);
+        }
+        catch (Exception) { }
+    }
+
+    /// <summary>The version recorded in "Apps and features", or null when nothing is installed.</summary>
+    public static Version? InstalledVersion()
+    {
+        try
+        {
+            using var k = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64).OpenSubKey(UninstallKey);
+            return System.Version.TryParse(k?.GetValue("DisplayVersion") as string, out var v) ? v : null;
+        }
+        catch (Exception) { return null; }
     }
 
     static void CopyWithRetry(string from, string to)
@@ -386,11 +480,11 @@ static class Installer
         if (name.Length > 0) Run("net.exe", $"share \"{name}\" /delete /y");
     }
 
-    static void RegisterUninstaller()
+    static void RegisterUninstaller(string version = Version)
     {
         using var k = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64).CreateSubKey(UninstallKey);
         k.SetValue("DisplayName", "Time Capsule Drive");
-        k.SetValue("DisplayVersion", Version);
+        k.SetValue("DisplayVersion", version);
         k.SetValue("Publisher", "TimeCapsuleDrive");
         k.SetValue("InstallLocation", InstallDir);
         k.SetValue("DisplayIcon", InstalledExe);
@@ -421,6 +515,7 @@ static class Installer
         StopService();
         if (drive.Length > 0) ShellNotify.DriveRemoved(drive);
         Run("schtasks.exe", $"/Delete /TN \"{TaskName}\" /F");
+        CloseNotice();
         Run("schtasks.exe", $"/End /TN \"{NewVersion.TaskName}\"");
         Run("schtasks.exe", $"/Delete /TN \"{NewVersion.TaskName}\" /F");
         RemoveShare(share);
@@ -431,7 +526,7 @@ static class Installer
         // The program cannot delete its own running file. A detached command prompt keeps trying for a minute,
         // which covers the time this process (and a message box it may still show) needs to go away.
         if (Directory.Exists(InstallDir))
-            Process.Start(new ProcessStartInfo("cmd.exe",
+            Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "cmd.exe"),
                 $"/c for /l %i in (1,1,30) do (ping -n 3 127.0.0.1 >nul & rmdir /s /q \"{InstallDir}\" 2>nul & if not exist \"{InstallDir}\" exit)")
             {
                 CreateNoWindow = true, UseShellExecute = false, WorkingDirectory = Environment.SystemDirectory,

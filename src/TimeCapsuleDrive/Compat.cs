@@ -156,7 +156,7 @@ namespace TimeCapsuleDrive
             if (release >= 528040) return;
             bool ru = System.Globalization.CultureInfo.CurrentUICulture.TwoLetterISOLanguageName == "ru";
             MessageBoxW(IntPtr.Zero, ru
-                ? "Р”Р»СЏ Time Capsule Drive РЅСѓР¶РµРЅ Microsoft .NET Framework 4.8.\n\nРЈСЃС‚Р°РЅРѕРІРёС‚Рµ РµРіРѕ СЃ СЃР°Р№С‚Р° Microsoft Рё Р·Р°РїСѓСЃС‚РёС‚Рµ РїСЂРѕРіСЂР°РјРјСѓ СЃРЅРѕРІР°:\nhttps://dotnet.microsoft.com/download/dotnet-framework/net48"
+                ? "Для Time Capsule Drive нужен Microsoft .NET Framework 4.8.\n\nУстановите его с сайта Microsoft и запустите программу снова:\nhttps://dotnet.microsoft.com/download/dotnet-framework/net48"
                 : "Time Capsule Drive needs Microsoft .NET Framework 4.8.\n\nInstall it from Microsoft and start the program again:\nhttps://dotnet.microsoft.com/download/dotnet-framework/net48",
                 "Time Capsule Drive", 0x30);
             Environment.Exit(3);

@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
+using System.Text;
 using Fsp;
 using TimeCapsuleDrive.Afp;
 using FileInfo = Fsp.Interop.FileInfo;
@@ -34,11 +35,14 @@ public sealed class CapsuleFs : FileSystemBase
         StatusNotFound = unchecked((int)0xC0000034), StatusCollision = unchecked((int)0xC0000035),
         StatusSharingViolation = unchecked((int)0xC0000043), StatusDiskFull = unchecked((int)0xC000007F),
         StatusWriteProtected = unchecked((int)0xC00000A2), StatusNetworkError = unchecked((int)0xC00000C4),
-        StatusDirNotEmpty = unchecked((int)0xC0000101), StatusIoError = unchecked((int)0xC0000185);
+        StatusDirNotEmpty = unchecked((int)0xC0000101),
+        StatusCannotDelete = unchecked((int)0xC0000121), StatusIoError = unchecked((int)0xC0000185);
 
     const uint AttrHidden = 0x2, AttrSystem = 0x4, AttrDirectory = 0x10, AttrArchive = 0x20;
     const uint FileDirectoryFile = 0x1;
     const uint AccessWriteData = 0x2, AccessAppendData = 0x4;
+    /// <summary>AFP attribute of a file or folder that was locked on a Mac: it cannot be deleted.</summary>
+    const ushort AttrDeleteInhibit = 0x0100;
     static readonly DateTime AfpEpoch = new(2000, 1, 1, 0, 0, 0, DateTimeKind.Utc);
 
     readonly AfpClient _afp;
@@ -49,6 +53,10 @@ public sealed class CapsuleFs : FileSystemBase
     readonly object _metaLock = new();
     readonly Dictionary<string, (Entry? entry, long at)> _meta = new();
     readonly Dictionary<string, (List<Entry> items, long at)> _lists = new();
+    // An answer from the server is cached only if nothing changed while it was on the way. Counted per folder,
+    // so that writing a file does not stop the listings of all other folders from being cached.
+    long _generation, _allChangedAt;
+    readonly Dictionary<string, long> _changedAt = new();
     readonly object _statesLock = new();
     readonly Dictionary<string, FileState> _states = new();
     (ulong free, ulong total, long at) _space;
@@ -59,6 +67,8 @@ public sealed class CapsuleFs : FileSystemBase
         public AfpClient.PendingRead Pending;
         public byte[] Buf = null!;
         public int Len = -1; // -1 while the request is still on the wire
+        /// <summary>How many bytes were asked for: the file's size at that time may have cut the block short.</summary>
+        public int Want;
     }
 
     /// <summary>A piece of a file that has been sent to the server but not yet acknowledged.</summary>
@@ -187,7 +197,30 @@ public sealed class CapsuleFs : FileSystemBase
     static string Key(string path)
     {
         var p = path.TrimEnd('\\');
-        return p.Length == 0 ? "\\" : p.ToLowerInvariant();
+        return p.Length == 0 ? "\\" : Composed(p).ToLowerInvariant();
+    }
+
+    /// <summary>
+    /// The server treats the composed and decomposed spellings of a name as the same file, and lists it composed.
+    /// The exception are the ranges HFS+ does not decompose, where the two spellings are different files.
+    /// </summary>
+    static string Composed(string path)
+    {
+        static bool Keep(char c) => c is >= '\u2000' and <= '\u2FFF' or >= '\uF900' and <= '\uFAFF' or '\uD87E';
+        try
+        {
+            if (path.IsNormalized(NormalizationForm.FormC)) return path;
+            var res = new StringBuilder(path.Length);
+            for (int i = 0, start = 0; i <= path.Length; i++)
+            {
+                if (i < path.Length && !Keep(path[i])) continue;
+                res.Append(path.Substring(start, i - start).Normalize(NormalizationForm.FormC));
+                if (i < path.Length) res.Append(path[i]);
+                start = i + 1;
+            }
+            return res.ToString();
+        }
+        catch (ArgumentException) { return path; } // not valid Unicode: take it as it is
     }
 
     static string ParentOf(string key)
@@ -220,9 +253,11 @@ public sealed class CapsuleFs : FileSystemBase
             // A fresh listing of the parent that did not contain this name means it does not exist.
             if (key != "\\" && _lists.TryGetValue(ParentOf(key), out var l) && now - l.at < MetaTtlMs) return null;
         }
+        long asked = Generation();
         var e = _afp.Stat(path);
         lock (_metaLock)
         {
+            if (ChangedSince(ParentOf(key), asked)) return e;
             // Both caches go together: a listing that outlives its entries would make files look missing.
             if (_meta.Count > 100_000) { _meta.Clear(); _lists.Clear(); }
             _meta[key] = (e, Environment.TickCount64);
@@ -237,10 +272,12 @@ public sealed class CapsuleFs : FileSystemBase
         if (!fresh)
             lock (_metaLock)
                 if (_lists.TryGetValue(key, out var l) && now - l.at < MetaTtlMs) return l.items;
+        long asked = Generation();
         var items = _afp.List(path);
         items.Sort((a, b) => string.CompareOrdinal(a.Name, b.Name));
         lock (_metaLock)
         {
+            if (ChangedSince(key, asked)) return items;
             now = Environment.TickCount64;
             if (_lists.Count > 2000) _lists.Clear();
             _lists[key] = (items, now);
@@ -249,10 +286,25 @@ public sealed class CapsuleFs : FileSystemBase
         return items;
     }
 
+    long Generation()
+    {
+        lock (_metaLock) return _generation;
+    }
+
+    /// <summary>Records that something in a folder was changed here. Caller holds _metaLock.</summary>
+    void MarkChanged(string folderKey) => _changedAt[folderKey] = ++_generation;
+
+    bool ChangedSince(string folderKey, long generation) =>
+        _allChangedAt > generation || (_changedAt.TryGetValue(folderKey, out var at) && at > generation);
+
     /// <summary>Forget everything cached; used after create, delete and rename, and when the server reports a change.</summary>
     void InvalidateAll()
     {
-        lock (_metaLock) { _meta.Clear(); _lists.Clear(); }
+        lock (_metaLock)
+        {
+            _meta.Clear(); _lists.Clear(); _changedAt.Clear();
+            _allChangedAt = ++_generation;
+        }
     }
 
     /// <summary>Drops what is remembered about a file, so that the next question about it goes to the server.</summary>
@@ -260,7 +312,7 @@ public sealed class CapsuleFs : FileSystemBase
     {
         string key = Key(path);
         // The parent's listing goes too: a listing without this entry would say the file does not exist.
-        lock (_metaLock) { _meta.Remove(key); _lists.Remove(ParentOf(key)); }
+        lock (_metaLock) { MarkChanged(ParentOf(key)); _meta.Remove(key); _lists.Remove(ParentOf(key)); }
     }
 
     void PutEntry(string path, Entry e)
@@ -268,6 +320,7 @@ public sealed class CapsuleFs : FileSystemBase
         string key = Key(path);
         lock (_metaLock)
         {
+            MarkChanged(ParentOf(key));
             _meta[key] = (e, Environment.TickCount64);
             _lists.Remove(ParentOf(key));
         }
@@ -317,7 +370,6 @@ public sealed class CapsuleFs : FileSystemBase
             {
                 try { _afp.SetTimes(st.Path, st.WantCreate, st.WantMod); }
                 catch (AfpException e) when (e.Code == AfpError.ObjectNotFound) { } // deleted meanwhile
-                Forget(st.Path);
             }
         }
         finally
@@ -327,6 +379,9 @@ public sealed class CapsuleFs : FileSystemBase
             st.WriteError = null;
             if (st.Gather != null) { ArrayPool<byte>.Shared.Return(st.Gather); st.Gather = null; }
             st.GatherLen = 0;
+            // The size remembered while writing is dropped below; what the server said before the last piece
+            // arrived must go with it.
+            if (st.Written) Forget(st.Path);
             st.Written = st.Deleted = false;
             st.Promised = null;
             st.KnownSize = null;
@@ -513,13 +568,22 @@ public sealed class CapsuleFs : FileSystemBase
     /// Binds a handle to its file. A handle that may write takes the write fork right away, so that
     /// "someone else is writing this file" is reported when the file is opened, not in the middle of saving.
     /// </summary>
-    Handle OpenFile(string path, uint grantedAccess)
+    Handle OpenFile(string path, uint grantedAccess, out bool lockedNow)
     {
         var st = Acquire(path);
+        lockedNow = false;
         try
         {
             if ((grantedAccess & (AccessWriteData | AccessAppendData)) != 0)
-                lock (st) EnsureFork(st, true);
+                lock (st)
+                {
+                    lockedNow = st.Fork is not { Writable: true };
+                    var fork = EnsureFork(st, true);
+                    // Another computer may have changed the file since its size was cached, and writing by the
+                    // old size would overwrite what it added. From here on nobody else can write it: take what
+                    // the server said about the file when it granted the fork.
+                    if (lockedNow) PutEntry(path, fork.Opened!);
+                }
         }
         catch
         {
@@ -535,7 +599,15 @@ public sealed class CapsuleFs : FileSystemBase
         FileNode = null!; FileDesc = null!; NormalizedName = null!; FileInfo = default;
         var e = GetEntry(FileName);
         if (e == null) return StatusNotFound;
-        FileDesc = e.IsDir ? new Handle(null, FileName) : OpenFile(FileName, GrantedAccess);
+        if (e.IsDir) FileDesc = new Handle(null, FileName);
+        else
+        {
+            var h = OpenFile(FileName, GrantedAccess, out bool lockedNow);
+            if (lockedNow)
+                try { e = GetEntry(FileName) ?? e; }
+                catch { Discard(h); throw; }
+            FileDesc = h;
+        }
         Fill(e, out FileInfo);
         return STATUS_SUCCESS;
     }
@@ -550,9 +622,17 @@ public sealed class CapsuleFs : FileSystemBase
             if (dir) _afp.CreateDir(FileName); else _afp.CreateFile(FileName);
         }
         finally { InvalidateAll(); }
-        var e = GetEntry(FileName);
-        if (e == null) return StatusIoError;
-        FileDesc = dir ? new Handle(null, FileName) : OpenFile(FileName, GrantedAccess);
+        // A file is opened first: the reply describes it, so it does not have to be asked about separately.
+        var h = dir ? new Handle(null, FileName) : OpenFile(FileName, GrantedAccess, out _);
+        Entry? e;
+        try { e = GetEntry(FileName); }
+        catch { Discard(h); throw; }
+        if (e == null)
+        {
+            Discard(h);
+            return StatusIoError;
+        }
+        FileDesc = h;
         Fill(e, out FileInfo);
         return STATUS_SUCCESS;
     }
@@ -618,6 +698,14 @@ public sealed class CapsuleFs : FileSystemBase
     public override void Close(object FileNode, object FileDesc)
     {
         var h = (Handle)FileDesc;
+        if (h.State is not { } st) return;
+        Deactivate(h);
+        Release(st);
+    }
+
+    /// <summary>Gives up a handle that Windows never received (the open failed after the file was bound to it).</summary>
+    void Discard(Handle h)
+    {
         if (h.State is not { } st) return;
         Deactivate(h);
         Release(st);
@@ -723,9 +811,15 @@ public sealed class CapsuleFs : FileSystemBase
 
         for (long b = first; b <= upto; b++)
         {
-            if (st.Blocks.ContainsKey(b)) continue;
-            var blk = new Block { Buf = ArrayPool<byte>.Shared.Rent(BlockSize) };
             int want = (int)Math.Min(BlockSize, size - b * BlockSize);
+            if (st.Blocks.TryGetValue(b, out var old))
+            {
+                // Asked for when the file was shorter (another computer has added to it since): ask again.
+                if (old.Want >= want) continue;
+                st.Blocks.Remove(b);
+                Release(old, true);
+            }
+            var blk = new Block { Buf = ArrayPool<byte>.Shared.Rent(BlockSize), Want = want };
             try { blk.Pending = _afp.BeginRead(fork, b * BlockSize, want, blk.Buf); }
             catch { ArrayPool<byte>.Shared.Return(blk.Buf); throw; }
             st.Blocks[b] = blk;
@@ -812,7 +906,7 @@ public sealed class CapsuleFs : FileSystemBase
             var fork = EnsureFork(st, true);
             try
             {
-                if (len >= GatherBelow)
+                if (len >= Math.Min(GatherBelow, _afp.MaxWrite))
                 {
                     // A large write: send it now and tell the application "written" only after the server has
                     // acknowledged every piece, so an error reaches the application that caused it.
@@ -835,12 +929,14 @@ public sealed class CapsuleFs : FileSystemBase
     }
 
     /// <summary>True when the volume is (nearly) full; asks the server at most every ten seconds.</summary>
-    bool SpaceIsShort(uint length)
+    bool SpaceIsShort(ulong length)
     {
         try
         {
-            var (free, _) = Space();
-            return free < (ulong)length + (4UL << 20);
+            if (Space().free >= length + (4UL << 20)) return false;
+            // Before refusing, ask again: space may have been freed since the figure was remembered.
+            lock (_metaLock) _space = default;
+            return Space().free < length + (4UL << 20);
         }
         catch (Exception) { return false; } // cannot tell: let the write itself decide
     }
@@ -1008,6 +1104,8 @@ public sealed class CapsuleFs : FileSystemBase
             if (SetAllocationSize && NewSize >= e.Size) return GetFileInfo(FileNode, FileDesc, out FileInfo);
             if (NewSize > e.Size)
             {
+                // Refuse now what could only fail when the file is closed, where nobody would see the error.
+                if (SpaceIsShort(NewSize - e.Size)) { FileInfo = default; return StatusDiskFull; }
                 EnsureFork(st, true);
                 st.Promised = NewSize;
                 st.Written = true;
@@ -1070,6 +1168,8 @@ public sealed class CapsuleFs : FileSystemBase
     public override int CanDelete(object FileNode, object FileDesc, string FileName)
     {
         var h = (Handle)FileDesc;
+        // Saying yes to what the server will refuse would report a failed delete as a success.
+        if (GetEntry(h.Path) is { } e && (e.Attr & AttrDeleteInhibit) != 0) return StatusCannotDelete;
         if (h.IsDir && ListDir(h.Path, true).Count > 0) return StatusDirNotEmpty;
         return STATUS_SUCCESS;
     }
@@ -1114,7 +1214,8 @@ public sealed class CapsuleFs : FileSystemBase
                     bool self = kv.Key == oldKey, inside = kv.Key.StartsWith(oldKey + "\\", StringComparison.Ordinal);
                     if (!self && !inside) continue;
                     var st = kv.Value;
-                    st.Path = self ? NewFileName : NewFileName.TrimEnd('\\') + st.Path.Substring(FileName.TrimEnd('\\').Length);
+                    st.Path = self ? NewFileName
+                        : NewFileName.TrimEnd('\\') + Composed(st.Path).Substring(Composed(FileName.TrimEnd('\\')).Length);
                     if (st.Fork != null) st.Fork.Path = st.Path;
                     _states.Remove(kv.Key);
                     _states[Key(st.Path)] = st;

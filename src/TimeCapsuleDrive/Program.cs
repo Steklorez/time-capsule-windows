@@ -13,6 +13,8 @@ static class Program
 {
     static readonly object LogLock = new();
     static string? _logFile;
+    static string _stopName = Installer.StopEventName;
+    static bool _testSystem;
 
     [DllImport("kernel32.dll")]
     static extern bool AttachConsole(int processId);
@@ -40,7 +42,8 @@ static class Program
         var rest = new List<string>();
         string? configPath = null, share = null, logPath = null;
         bool network = false, system = false, silent = false;
-        int chaos = 0;
+        int chaos = 0, parent = 0, testCrash = 0;
+        long parentStarted = 0;
         for (int i = 0; i < args.Length; i++)
         {
             if (args[i] == "--config" && i + 1 < args.Length) configPath = args[++i];
@@ -51,6 +54,18 @@ static class Program
             else if (args[i] == "--net") network = true;
             else if (args[i] == "--system") system = true;
             else if (args[i] == "--silent") silent = true;
+            // Internal: the supervisor's process id and start time (id:ticks), given to the copy of the program it starts.
+            else if (args[i] == "--parent" && i + 1 < args.Length)
+            {
+                var id = args[++i].Split(':');
+                parent = int.Parse(id[0]);
+                if (id.Length > 1) parentStarted = long.Parse(id[1]);
+            }
+            // Testing aids: a stop event of one's own, and a crash of the drive after so many seconds.
+            else if (args[i] == "--stop-event" && i + 1 < args.Length) _stopName = args[++i];
+            // ...and everything --system does, short of needing administrator rights for the drive letter.
+            else if (args[i] == "--test-system") system = _testSystem = true;
+            else if (args[i] == "--test-crash" && i + 1 < args.Length) testCrash = int.Parse(args[++i]);
             else rest.Add(args[i]);
         }
         string cmd = rest.Count > 0 ? rest[0].ToLowerInvariant() : "setup";
@@ -83,7 +98,8 @@ static class Program
                 case "update-check":
                 {
                     int at = rest.IndexOf("--as-version");
-                    return NewVersion.Check(rest.Contains("--force"), at >= 0 && at + 1 < rest.Count ? rest[at + 1] : null);
+                    return NewVersion.Check(rest.Contains("--force"), at >= 0 && at + 1 < rest.Count ? rest[at + 1] : null,
+                        rest.Contains("--preview"));
                 }
                 case "winfsp-check":
                     Console.WriteLine(Installer.BundledWinFsp() == null ? "WinFsp installer: not included in this build (will be downloaded)"
@@ -93,12 +109,18 @@ static class Program
                     return 0;
             }
 
-            var cfg = Config.Load(configPath);
             if (cmd == "mount")
             {
-                _logFile = Path.Combine(Path.GetDirectoryName(cfg.File)!, "timecapsule.log");
-                return Mount(cfg, rest.Count > 1 ? rest[1] : cfg.Drive, network, system, chaos);
+                // The log comes first: settings that cannot be read must be reported somewhere.
+                _logFile = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(configPath ?? Config.Find() ?? Config.InstalledPath))!, "timecapsule.log");
+                // So does the stop event: a stop request must be heard while the drive is still connecting.
+                using var stop = CreateStopEvent();
+                if (system && parent == 0) return Supervise(args, stop);
+                if (testCrash > 0) new Thread(() => { Thread.Sleep(testCrash * 1000); throw new InvalidOperationException("crash for testing"); }) { IsBackground = true }.Start();
+                var settings = Config.Load(configPath);
+                return Mount(settings, rest.Count > 1 ? rest[1] : settings.Drive, network, system, stop, parent, parentStarted, chaos);
             }
+            var cfg = Config.Load(configPath);
             using var afp = new AfpClient(cfg.Host, cfg.Port, cfg.Volume, cfg.Login, cfg.Password, null, Log);
             switch (cmd)
             {
@@ -117,12 +139,19 @@ static class Program
                 default: Usage(); return 2;
             }
         }
-        catch (Exception e) when (e is AfpException or AfpConnectionException or FileNotFoundException or InvalidDataException or InvalidOperationException)
+        catch (Exception e) when (e is AfpException or IOException or InvalidDataException or InvalidOperationException or FormatException
+            or OverflowException or UnauthorizedAccessException or System.Security.Cryptography.CryptographicException)
         {
-            Log("failed: " + e.Message);
+            Log("failed: " + Describe(e));
             return 1;
         }
     }
+
+    /// <summary>
+    /// The message alone, except for a library that could not be loaded: there the type and the error code
+    /// (0x800711C7 when Smart App Control blocks it) are what tells what happened.
+    /// </summary>
+    static string Describe(Exception e) => e is FileLoadException ? e.ToString() : e.Message.Trim();
 
     static void Usage() => Console.WriteLine(
         """
@@ -218,7 +247,7 @@ static class Program
 
     static int Stop()
     {
-        if (!EventWaitHandle.TryOpenExisting(Installer.StopEventName, out var ev))
+        if (!EventWaitHandle.TryOpenExisting(_stopName, out var ev))
         {
             Console.WriteLine("the drive is not running (or this needs administrator rights)");
             return 1;
@@ -230,13 +259,100 @@ static class Program
 
     // ---------------------------------------------------------------- the drive
 
-    /// <param name="chaos">Testing aid: cut the connection every this many seconds (0 = never).</param>
-    static int Mount(Config cfg, string drive, bool network, bool system, int chaos = 0)
+    /// <summary>
+    /// What the scheduled task runs. The drive itself is a second copy of the program, started here and started
+    /// again whenever it ends without having been asked to: the task scheduler does not restart a program that
+    /// crashed or was killed.
+    /// </summary>
+    static int Supervise(string[] args, EventWaitHandle? stop)
     {
+        int[] delays = { 5_000, 30_000, 120_000, 300_000 };
+        using var never = new ManualResetEvent(false);
+        WaitHandle asked = stop ?? (WaitHandle)never;
+        using var self = Process.GetCurrentProcess();
+        var command = CommandLine.Join(args.Concat(new[] { "--parent", self.Id + ":" + self.StartTime.ToUniversalTime().Ticks }));
+        int failures = 0;
+        while (!asked.WaitOne(0))
+        {
+            long started = Environment.TickCount64;
+            string ending;
+            try
+            {
+                using var child = Process.Start(new ProcessStartInfo(Environment.ProcessPath!, command) { UseShellExecute = false, CreateNoWindow = true })!;
+                child.WaitForExit();
+                // Only a stop request ends the supervisor; exit code 0 alone does not say there was one. Without
+                // a stop event nobody can ask, and 0 is then a deliberate quit (Ctrl+C).
+                if (child.ExitCode == 0 && stop == null) break;
+                ending = $"the drive ended unexpectedly (exit code {child.ExitCode})";
+            }
+            catch (Exception e) { ending = "the drive could not be started: " + e.Message; }
+            if (asked.WaitOne(0)) break;
+            if (Environment.TickCount64 - started > 600_000) failures = 0; // it had been running well
+            int delay = delays[Math.Min(failures++, delays.Length - 1)];
+            Log($"{ending}; starting it again in {delay / 1000} s");
+            if (asked.WaitOne(delay)) break;
+        }
+        return 0;
+    }
+
+    /// <summary>Becomes signalled when the supervising process ends, however it ends.</summary>
+    static WaitHandle WatchParent(int parent, long started)
+    {
+        var gone = new ManualResetEvent(false);
+        try
+        {
+            var p = Process.GetProcessById(parent); // kept alive by the event subscription
+            p.Exited += (_, _) => gone.Set();
+            p.EnableRaisingEvents = true;
+            // A process with another start time only reuses the number of a supervisor that is already gone. (The
+            // exact time is compared: "older than this one" would be wrong after the clock has been set back.)
+            if (p.HasExited || p.StartTime.ToUniversalTime().Ticks != started) gone.Set();
+        }
+        catch (Exception e) when (e is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception) { gone.Set(); }
+        return gone;
+    }
+
+    /// <summary>
+    /// Runs a step that may block for long (connecting) on a thread of its own, so that a request to quit is
+    /// obeyed at once. Returns false in that case; the abandoned thread ends with the process.
+    /// </summary>
+    static bool Finish(Action step, WaitHandle[] quit, out Exception? error)
+    {
+        var done = new ManualResetEvent(false);
+        Exception? failure = null;
+        new Thread(() =>
+        {
+            try { step(); }
+            catch (Exception e) { failure = e; }
+            finally { done.Set(); }
+        }) { IsBackground = true }.Start();
+        bool finished = WaitHandle.WaitAny(quit.Append(done).ToArray()) == quit.Length;
+        error = finished ? failure : null;
+        return finished;
+    }
+
+    /// <param name="parent">Process id of the supervisor, or 0 when there is none.</param>
+    /// <param name="chaos">Testing aid: cut the connection every this many seconds (0 = never).</param>
+    static int Mount(Config cfg, string drive, bool network, bool system, EventWaitHandle? stop, int parent, long parentStarted,
+        int chaos)
+    {
+        // Every read and write of an application waits for this process to be woken, often for a few kilobytes at a
+        // time. On a busy computer each wake-up at normal priority costs about 10 ms: reading falls below 1 MB/s.
+        try { using var me = Process.GetCurrentProcess(); me.PriorityClass = ProcessPriorityClass.AboveNormal; }
+        catch (Exception e) when (e is System.ComponentModel.Win32Exception or InvalidOperationException) { } // only speed is at stake
+        var ctrlC = new ManualResetEvent(false);
+        Console.CancelKeyPress += (_, a) => { a.Cancel = true; ctrlC.Set(); };
+        var signals = new List<WaitHandle> { ctrlC };
+        if (stop != null) signals.Add(stop);
+        if (parent != 0) signals.Add(WatchParent(parent, parentStarted));
+        var quit = signals.ToArray();
+
         // The system-wide drive announces itself under the installation's name, so that a restart cleans up after a
         // crash. Any other instance gets a name of its own: two programs sharing one name would keep throwing each
         // other's session out.
-        var afp = new AfpClient(cfg.Host, cfg.Port, cfg.Volume, cfg.Login, cfg.Password, system ? cfg.ClientId : cfg.ClientId + "-" + Environment.ProcessId, Log);
+        // (A test of the background drive keeps one name across restarts of its child, but never the installed one's.)
+        string clientId = !system ? cfg.ClientId + "-" + Environment.ProcessId : _testSystem ? cfg.ClientId + "-test" + parent : cfg.ClientId;
+        var afp = new AfpClient(cfg.Host, cfg.Port, cfg.Volume, cfg.Login, cfg.Password, clientId, Log);
         bool installed = string.Equals(cfg.File, Config.InstalledPath, StringComparison.OrdinalIgnoreCase);
         if (system && installed) Status.Enable(cfg.Host, drive.TrimEnd('\\'));
         Status.Report(Status.Connecting);
@@ -258,51 +374,116 @@ static class Program
         if (cfg.ServerName.Length > 0)
             afp.Relocate = () => Discovery.FindByName(cfg.ServerName, cfg.Model);
 
-        // Connect and log in now, so that a wrong password is reported before the drive appears.
-        // At boot the network may not be up yet, so connection failures are retried.
-        for (int attempt = 1; ; attempt++)
+        // The supervisor's handle is the last one watched.
+        void LogOrphaned()
         {
-            try { afp.Stat("\\"); break; }
-            catch (AfpConnectionException e)
-            {
-                if (attempt == 1 || attempt % 30 == 0) Log("server not reachable yet, will keep trying: " + e.Message);
-                Thread.Sleep(10_000);
-            }
+            if (parent != 0 && quit[quit.Length - 1].WaitOne(0)) Log("the supervising process is gone; stopping");
+        }
+        int Abandoned()
+        {
+            LogOrphaned();
+            Log("stopped before the drive was mounted");
+            return 0;
         }
 
-        var fs = new CapsuleFs(afp, cfg.Volume, Log);
-        var host = new FileSystemHost(fs)
-        {
-            SectorSize = 4096,
-            SectorsPerAllocationUnit = 1,
-            MaxComponentLength = 255,
-            FileInfoTimeout = 1000,
-            CaseSensitiveSearch = false,
-            CasePreservedNames = true,
-            UnicodeOnDisk = true,
-            PersistentAcls = false,
-            PostCleanupWhenModifiedOnly = false, // the file system finishes a file as soon as its last handle is closed
-            VolumeCreationTime = (ulong)DateTime.UtcNow.ToFileTimeUtc(),
-            VolumeSerialNumber = 0x54434150,
-            FileSystemName = Installer.FileSystemName,
-        };
-        if (network) host.Prefix = $"\\{cfg.Host}\\{cfg.Volume}";
         // "\\.\T:" asks WinFsp to mount through the Mount Manager: the drive then exists for every user and
         // for Windows services (file sharing), not only for the account that started this process.
-        string mountPoint = system ? "\\\\.\\" + drive.TrimEnd('\\') : drive;
-        int status = host.Mount(mountPoint, null, false, 0);
-        if (status < 0)
+        string mountPoint = system && !_testSystem ? "\\\\.\\" + drive.TrimEnd('\\') : drive;
+        CapsuleFs? fs = null;
+        FileSystemHost? host = null;
+
+        // Connect and log in before the drive appears, then mount it. The background drive keeps trying whatever
+        // goes wrong (at boot the network may not be up yet); a mount in the foreground reports the error at once.
+        afp.PatienceMs = 0; // the waiting is done here
+        int backoff = 30_000;
+        string logged = "";
+        long loggedAt = 0;
+        while (true)
         {
-            Log($"cannot mount {mountPoint}: status 0x{status:X8}");
-            Status.Report(Status.Error, $"cannot mount {mountPoint} (0x{status:X8})");
-            afp.Dispose();
-            return 1;
+            if (!Finish(() => afp.Stat("\\"), quit, out var error))
+                return Abandoned();
+            string problem;
+            int wait = 0; // 0 = the growing pause
+            if (error == null)
+            {
+                try
+                {
+                    fs = new CapsuleFs(afp, cfg.Volume, Log);
+                    host = new FileSystemHost(fs)
+                    {
+                        SectorSize = 4096,
+                        SectorsPerAllocationUnit = 1,
+                        MaxComponentLength = 255,
+                        FileInfoTimeout = 1000,
+                        CaseSensitiveSearch = false,
+                        CasePreservedNames = true,
+                        UnicodeOnDisk = true,
+                        PersistentAcls = false,
+                        PostCleanupWhenModifiedOnly = false, // the file system finishes a file as soon as its last handle is closed
+                        VolumeCreationTime = (ulong)DateTime.UtcNow.ToFileTimeUtc(),
+                        VolumeSerialNumber = 0x54434150,
+                        FileSystemName = Installer.FileSystemName,
+                    };
+                    if (network) host.Prefix = $"\\{cfg.Host}\\{cfg.Volume}";
+                    int status = host.Mount(mountPoint, null, false, 0);
+                    if (status >= 0) break;
+                    problem = $"cannot mount {mountPoint}: status 0x{status:X8}";
+                }
+                catch (TypeInitializationException e) when (parent != 0)
+                {
+                    // .NET remembers a failed type initialiser (WinFsp's) for the life of the process: only a
+                    // new process can try again, and the supervisor starts one.
+                    problem = $"cannot mount {mountPoint}: {e.InnerException?.Message ?? e.Message}";
+                    Log(problem);
+                    Status.Report(Status.Error, problem);
+                    fs?.CloseAll();
+                    afp.Dispose();
+                    return 1;
+                }
+                catch (Exception e) { problem = $"cannot mount {mountPoint}: {Describe(e)}"; }
+                fs?.CloseAll();
+                host?.Dispose();
+                Status.Report(Status.Error, problem);
+            }
+            else
+            {
+                problem = error.Message.Trim();
+                if (error is AfpConnectionException) wait = 10_000;
+                else if (error is AfpException { Code: AfpError.UserNotAuth or AfpError.AccessDenied or AfpError.ParamErr }) wait = 300_000;
+                else if (error is not AfpException) Status.Report(Status.Error, error.Message);
+            }
+            if (!system)
+            {
+                Log(problem);
+                afp.Dispose();
+                return 1;
+            }
+            if (wait == 0)
+            {
+                wait = backoff;
+                backoff = Math.Min(backoff * 2, 300_000);
+            }
+            else backoff = 30_000;
+            // The same trouble is written down once, then every half hour.
+            if (problem != logged || Environment.TickCount64 - loggedAt > 1_800_000)
+            {
+                Log(problem + "; will keep trying");
+                logged = problem;
+                loggedAt = Environment.TickCount64;
+            }
+            if (WaitHandle.WaitAny(quit, wait) != WaitHandle.WaitTimeout)
+            {
+                afp.Dispose(); // nothing is connecting now: log out politely
+                return Abandoned();
+            }
         }
         Log($"mounted {cfg.Host} '{cfg.Volume}' as {host.MountPoint()}");
+        afp.PatienceMs = AfpClient.DefaultPatienceMs;
+        Status.Report(Status.Connected);
 
         Power.Watch(onSuspend: () => { fs.FlushAll(); afp.Sleep(); }, onResume: afp.Wake, Log);
 
-        if (system && cfg.Share.Length > 0)
+        if (system && !_testSystem && cfg.Share.Length > 0)
         {
             // Sharing is redone after every mount: at boot the Windows sharing service starts before this drive
             // exists and silently drops a share whose drive is missing.
@@ -315,12 +496,11 @@ static class Program
         }
         using var chaosTimer = chaos > 0 ? new Timer(_ => afp.DebugCutConnection(), null, chaos * 1000, chaos * 1000) : null;
 
-        var ctrlC = new ManualResetEvent(false);
-        Console.CancelKeyPress += (_, a) => { a.Cancel = true; ctrlC.Set(); };
-        using var stop = CreateStopEvent();
-        WaitHandle.WaitAny(stop != null ? new WaitHandle[] { ctrlC, stop } : new WaitHandle[] { ctrlC });
+        WaitHandle.WaitAny(quit);
+        LogOrphaned();
 
         // Orderly shutdown: take the drive away, close every file on the server, log out.
+        afp.PatienceMs = 0; // nobody is to sit out an outage now
         host.Unmount();
         fs.CloseAll();
         afp.Dispose();
@@ -336,7 +516,10 @@ static class Program
             var sec = new EventWaitHandleSecurity();
             foreach (var sid in new[] { WellKnownSidType.LocalSystemSid, WellKnownSidType.BuiltinAdministratorsSid })
                 sec.AddAccessRule(new EventWaitHandleAccessRule(new SecurityIdentifier(sid, null), EventWaitHandleRights.FullControl, AccessControlType.Allow));
-            return EventWaitHandleAcl.Create(false, EventResetMode.ManualReset, Installer.StopEventName, out _, sec);
+            // A test's own event is also opened by the test, which runs as an ordinary user.
+            if (_stopName != Installer.StopEventName)
+                sec.AddAccessRule(new EventWaitHandleAccessRule(WindowsIdentity.GetCurrent().User!, EventWaitHandleRights.FullControl, AccessControlType.Allow));
+            return EventWaitHandleAcl.Create(false, EventResetMode.ManualReset, _stopName, out _, sec);
         }
         catch (Exception) { return null; } // not allowed to create machine-wide objects: Ctrl+C still works
     }
