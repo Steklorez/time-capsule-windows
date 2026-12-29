@@ -11,6 +11,8 @@
 
 ![Run the installer, and the Time Capsule shows up in This PC as a normal drive](docs/hero-en.png)
 
+### [🛒 Time Capsule Drive on itch.io: name your own price (from $0)](https://steklorez.itch.io/time-capsule-drive)
+
 ### [⬇ Download TimeCapsuleDriveSetup.exe](https://github.com/Steklorez/time-capsule-windows/releases/latest/download/TimeCapsuleDriveSetup.exe)
 
 <div align="center">

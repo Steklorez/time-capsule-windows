@@ -11,6 +11,8 @@
 
 ![Запустите установщик, и Time Capsule появится в «Этом компьютере» как обычный диск](docs/hero-ru.png)
 
+### [🛒 Time Capsule Drive на itch.io: назовите свою цену (можно $0)](https://steklorez.itch.io/time-capsule-drive)
+
 ### [⬇ Скачать TimeCapsuleDriveSetup.exe](https://github.com/Steklorez/time-capsule-windows/releases/latest/download/TimeCapsuleDriveSetup.exe)
 
 <div align="center">
